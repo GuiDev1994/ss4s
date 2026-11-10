@@ -59,6 +59,7 @@ static SS4S_AudioOpenResult OpenAudio(const SS4S_AudioInfo *info, SS4S_AudioInst
     context->audioWinMaxAheadMs = 0;
     context->audioLastFeedMs = 0;
     context->audioWinShed = 0;
+    context->audioWinLate = 0;
     context->audioFrameMs = 5;
     const char *seqEnv = getenv("SS4S_NDL_AUDIO_SEQUENTIAL_PTS");
     context->audioSequentialPts = info->codec == SS4S_AUDIO_OPUS && (seqEnv == NULL || strcmp(seqEnv, "0") != 0);
@@ -230,17 +231,27 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
          * Limelight hands packets over in pairs, so the arrival millisecond repeats for ~45% of
          * them (C5/G5 logs: 80-96 repeated stamps per 200). NDL's Opus plane treats a repeated
          * stamp as an overlapping buffer and drops audio: 5.1 cuts while PCM, which plays by
-         * sample count, does not. Step one frame past the last stamp instead. That can only run
-         * ahead (the old +5 ms grid ratcheted), so a packet more than audioMaxAheadMs ahead of
-         * the clock is shed: one 5 ms frame lost beats a lead that never comes back.
+         * sample count, does not. Step one frame past the last stamp instead.
+         *
+         * The lead is a jitter buffer, so the stamp only goes back to the clock when the plane
+         * has really run dry (the next slot is already in the past). Re-anchoring whenever the
+         * next slot fell behind now + lead, as before, punched a hole in the timeline after
+         * every arrival gap longer than one frame, and then shed the late burst that should
+         * have filled it: the lead added latency and absorbed no jitter at all.
+         *
+         * Stamps can only run ahead of the clock, never ratchet (the old +5 ms grid did): a
+         * packet more than audioMaxAheadMs past now + lead is shed, one 5 ms frame lost.
          */
         int64_t next_ms = context->lastAudioPtsMs + context->audioFrameMs;
-        if (next_ms > due_ms) {
-            if (next_ms - due_ms > context->audioMaxAheadMs) {
-                context->audioWinShed++;
-                pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
-                return SS4S_AUDIO_FEED_OK;
-            }
+        if (next_ms < now_ms) {
+            /* Underrun: the plane already played past this slot. Rebuild the cushion. */
+            context->audioWinLate++;
+            pts = due_ms;
+        } else if (next_ms - due_ms > context->audioMaxAheadMs) {
+            context->audioWinShed++;
+            pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
+            return SS4S_AUDIO_FEED_OK;
+        } else {
             pts = next_ms;
         }
     }
@@ -275,15 +286,17 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
         /* 5 ms Opus frames: ~200 feeds/s. Repeats = packets stamped on the previous stamp. */
         SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL",
                             "Audio feed 1s: %u packets, %u repeated stamps, max gap %lld ms, "
-                            "max stamp ahead of due %lld ms, lead %lld ms, PLC %u, shed %u",
+                            "max stamp ahead of due %lld ms, lead %lld ms, PLC %u, shed %u, late %u",
                             context->audioWinFeeds, context->audioWinRepeats,
                             (long long) context->audioWinMaxGapMs, (long long) context->audioWinMaxAheadMs,
-                            (long long) context->audioLeadMs, context->audioPlcFrames, context->audioWinShed);
+                            (long long) context->audioLeadMs, context->audioPlcFrames, context->audioWinShed,
+                            context->audioWinLate);
         context->audioWinFeeds = 0;
         context->audioWinRepeats = 0;
         context->audioWinMaxGapMs = 0;
         context->audioWinMaxAheadMs = 0;
         context->audioWinShed = 0;
+        context->audioWinLate = 0;
     }
     pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
     return SS4S_AUDIO_FEED_OK;

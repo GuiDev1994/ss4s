@@ -46,6 +46,8 @@ struct SS4S_PlayerContext {
     int64_t audioFrameMs;
     int64_t audioMaxAheadMs;
     unsigned audioWinShed;
+    /* Packets whose slot was already in the past: the plane ran dry, an audible cut. */
+    unsigned audioWinLate;
     /* Audio plane occupancy log (1/s): a growing plane drags video presentation with it. */
     int64_t lastAudioFillLogMs;
     bool firstVideoFeedLogged;
