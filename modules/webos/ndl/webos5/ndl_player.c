@@ -834,11 +834,17 @@ static void LoadCallback(int type, long long numValue, const char *strValue) {
             break;
         }
         case 0x31: {
-            pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
-            if (ActivatePlayerContext != NULL && ActivatePlayerContext->mediaLoaded) {
-                NdlPresentGateSignal(ActivatePlayerContext);
+            /* RENDERED_FRAME arrives on NDL's own thread for every frame. FeedAudio holds the
+             * driver lock across NDL_DirectAudioPlay, so waiting for it here ties NDL's callback
+             * thread to the audio feed (and the other way round if NDL serializes the two).
+             * The present gate only feeds panel-phase pacing, which Aurora keeps off: skip this
+             * frame's signal rather than block. */
+            if (pthread_mutex_trylock(&SS4S_NDL_webOS5_Lock) == 0) {
+                if (ActivatePlayerContext != NULL && ActivatePlayerContext->mediaLoaded) {
+                    NdlPresentGateSignal(ActivatePlayerContext);
+                }
+                pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
             }
-            pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
             AuroraFrameDiagLogEvent(type, numValue, strValue);
             break;
         }

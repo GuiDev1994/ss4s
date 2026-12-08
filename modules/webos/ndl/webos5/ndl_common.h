@@ -20,13 +20,14 @@ struct SS4S_PlayerContext {
     NDL_DIRECTMEDIA_DATA_INFO_T mediaInfo;
     struct SS4S_OpusEmpty *opusEmpty;
     struct SS4S_NDLOpusFix *opusFix;
-    bool mediaLoaded;
+    /* Read without SS4S_NDL_webOS5_Lock on the feed fast paths and in NDL callbacks. */
+    _Atomic bool mediaLoaded;
     struct timespec mediaLoadedTime;
     /* NDL v2 load gate (pf-webOS PR #249): LOADCOMPLETED / feed-anyway. */
     _Atomic bool loadCompleted;
     _Atomic bool feedUnblocked;
     _Atomic bool primeStop;
-    bool primeThreadRunning;
+    _Atomic bool primeThreadRunning;
     pthread_t primeThread;
     int64_t lastAudioPtsMs;
     /* Fixed stamp lead on real audio (SS4S_NDL_AUDIO_LEAD_MS): jitter slack for the plane. */

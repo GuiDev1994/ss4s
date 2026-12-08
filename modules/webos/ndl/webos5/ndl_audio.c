@@ -281,16 +281,20 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
         pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
         return SS4S_AUDIO_FEED_ERROR;
     }
-    if (now_ms - context->lastAudioFillLogMs >= 1000) {
+    /* Snapshot the 1 s window under the lock, log after releasing it. */
+    bool logWindow = now_ms - context->lastAudioFillLogMs >= 1000;
+    unsigned winFeeds = 0, winRepeats = 0, plcFrames = 0, winShed = 0, winLate = 0;
+    long long winMaxGap = 0, winMaxAhead = 0, leadMs = 0;
+    if (logWindow) {
         context->lastAudioFillLogMs = now_ms;
-        /* 5 ms Opus frames: ~200 feeds/s. Repeats = packets stamped on the previous stamp. */
-        SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL",
-                            "Audio feed 1s: %u packets, %u repeated stamps, max gap %lld ms, "
-                            "max stamp ahead of due %lld ms, lead %lld ms, PLC %u, shed %u, late %u",
-                            context->audioWinFeeds, context->audioWinRepeats,
-                            (long long) context->audioWinMaxGapMs, (long long) context->audioWinMaxAheadMs,
-                            (long long) context->audioLeadMs, context->audioPlcFrames, context->audioWinShed,
-                            context->audioWinLate);
+        winFeeds = context->audioWinFeeds;
+        winRepeats = context->audioWinRepeats;
+        winMaxGap = (long long) context->audioWinMaxGapMs;
+        winMaxAhead = (long long) context->audioWinMaxAheadMs;
+        leadMs = (long long) context->audioLeadMs;
+        plcFrames = context->audioPlcFrames;
+        winShed = context->audioWinShed;
+        winLate = context->audioWinLate;
         context->audioWinFeeds = 0;
         context->audioWinRepeats = 0;
         context->audioWinMaxGapMs = 0;
@@ -299,6 +303,13 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
         context->audioWinLate = 0;
     }
     pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
+    if (logWindow) {
+        /* 5 ms Opus frames: ~200 feeds/s. Repeats = packets stamped on the previous stamp. */
+        SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL",
+                            "Audio feed 1s: %u packets, %u repeated stamps, max gap %lld ms, "
+                            "max stamp ahead of due %lld ms, lead %lld ms, PLC %u, shed %u, late %u",
+                            winFeeds, winRepeats, winMaxGap, winMaxAhead, leadMs, plcFrames, winShed, winLate);
+    }
     return SS4S_AUDIO_FEED_OK;
 }
 
