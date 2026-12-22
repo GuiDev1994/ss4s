@@ -51,37 +51,11 @@ static SS4S_AudioOpenResult OpenAudio(const SS4S_AudioInfo *info, SS4S_AudioInst
                                       SS4S_PlayerContext *context) {
     SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL", "OpenAudio called");
     pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
-    context->audioLeadMs = 0;
     context->audioPlcFrames = 0;
     context->audioWinFeeds = 0;
     context->audioWinRepeats = 0;
     context->audioWinMaxGapMs = 0;
-    context->audioWinMaxAheadMs = 0;
     context->audioLastFeedMs = 0;
-    context->audioWinShed = 0;
-    context->audioWinLate = 0;
-    context->audioFrameMs = 5;
-    const char *seqEnv = getenv("SS4S_NDL_AUDIO_SEQUENTIAL_PTS");
-    context->audioSequentialPts = info->codec == SS4S_AUDIO_OPUS && (seqEnv == NULL || strcmp(seqEnv, "0") != 0);
-    const char *leadEnv = getenv("SS4S_NDL_AUDIO_LEAD_MS");
-    if (leadEnv != NULL && leadEnv[0] != 0) {
-        long lead = strtol(leadEnv, NULL, 10);
-        if (lead > 0 && lead <= 150) {
-            context->audioLeadMs = lead;
-        }
-    }
-    if (info->samplesPerFrame > 0 && info->sampleRate > 0) {
-        context->audioFrameMs = (int64_t) info->samplesPerFrame * 1000 / info->sampleRate;
-        if (context->audioFrameMs <= 0) {
-            context->audioFrameMs = 1;
-        }
-    }
-    /* Pairs arrive together (~10 ms apart), so one frame ahead is normal; past a few frames
-     * the host clock is running ahead of ours and the excess is shed instead of kept. */
-    context->audioMaxAheadMs = 4 * context->audioFrameMs;
-    SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL", "Audio stamp lead %lld ms, sequential stamps %s (frame %lld ms)",
-                        (long long) context->audioLeadMs, context->audioSequentialPts ? "on" : "off",
-                        (long long) context->audioFrameMs);
     SS4S_AudioOpenResult result;
     switch (info->codec) {
         case SS4S_AUDIO_PCM_S16LE: {
@@ -141,10 +115,15 @@ static SS4S_AudioOpenResult OpenAudio(const SS4S_AudioInfo *info, SS4S_AudioInst
                                         opusConfig.mapping[3], opusConfig.mapping[4], opusConfig.mapping[5],
                                         (unsigned) frameDurationUs);
                 }
-                if (opusConfig.channels == 6 && !IsOpusPassthroughSupported(&opusConfig)) {
-                    SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL",
-                                        "Channel config is not supported, enabling re-encoding. "
-                                        "This will introduce audio latency");
+                /* Aurora "Re-encode 5.1 audio" (SS4S_NDL_OPUS_REENCODE=1): transcode even a layout
+                 * NDL could take as is. Passthrough cut out on the C5 (#80); the transcoder's CBR
+                 * output in NDL's own 4-stream layout did not when it was last tried. */
+                const char *reencodeEnv = getenv("SS4S_NDL_OPUS_REENCODE");
+                const bool forceReencode = reencodeEnv != NULL && strcmp(reencodeEnv, "1") == 0;
+                if (opusConfig.channels == 6 && (forceReencode || !IsOpusPassthroughSupported(&opusConfig))) {
+                    SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "%s, enabling re-encoding. "
+                                        "This will introduce audio latency",
+                                        forceReencode ? "Re-encode 5.1 is on" : "Channel config is not supported");
                     context->opusFix = SS4S_NDLOpusFixCreate(&opusConfig);
                     if (!context->opusFix) {
                         result = SS4S_AUDIO_OPEN_ERROR;
@@ -214,52 +193,18 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
         return SS4S_AUDIO_FEED_NOT_READY;
     }
     /*
-     * Stamp on the player clock plus a fixed lead, and do not step below the last stamp.
-     * A +5 ms or +1 ms per-packet grid ratchets ahead on every burst (the lead only grows)
-     * and NDL then cuts 5.1; a constant lead does not. Floor at the last stamp so a packet
-     * cannot rewind under the prime — a rewind mutes the plane. The lead is what lets a late
-     * burst arrive before the plane runs dry (punktfunk: raise it first if offload drops out).
+     * Stamp on the player clock and never step below the last stamp: a rewind under the
+     * prime mutes the plane. Same rule as punktfunk's NDL plane (lead 0). A fixed lead,
+     * sequential per-frame stamps with shedding, and pts 0 were tried against the C5 5.1
+     * cuts in 2026-12 and none of them stopped them.
      */
     int64_t now_ms = (int64_t) SS4S_NDL_webOS5_GetPts(context);
     if (now_ms < 0) {
         now_ms = 0;
     }
-    int64_t due_ms = now_ms + context->audioLeadMs;
-    int64_t pts = context->lastAudioPtsMs > due_ms ? context->lastAudioPtsMs : due_ms;
-    if (context->audioSequentialPts && context->lastAudioPtsMs > 0) {
-        /*
-         * Limelight hands packets over in pairs, so the arrival millisecond repeats for ~45% of
-         * them (C5/G5 logs: 80-96 repeated stamps per 200). NDL's Opus plane treats a repeated
-         * stamp as an overlapping buffer and drops audio: 5.1 cuts while PCM, which plays by
-         * sample count, does not. Step one frame past the last stamp instead.
-         *
-         * The lead is a jitter buffer, so the stamp only goes back to the clock when the plane
-         * has really run dry (the next slot is already in the past). Re-anchoring whenever the
-         * next slot fell behind now + lead, as before, punched a hole in the timeline after
-         * every arrival gap longer than one frame, and then shed the late burst that should
-         * have filled it: the lead added latency and absorbed no jitter at all.
-         *
-         * Stamps can only run ahead of the clock, never ratchet (the old +5 ms grid did): a
-         * packet more than audioMaxAheadMs past now + lead is shed, one 5 ms frame lost.
-         */
-        int64_t next_ms = context->lastAudioPtsMs + context->audioFrameMs;
-        if (next_ms < now_ms) {
-            /* Underrun: the plane already played past this slot. Rebuild the cushion. */
-            context->audioWinLate++;
-            pts = due_ms;
-        } else if (next_ms - due_ms > context->audioMaxAheadMs) {
-            context->audioWinShed++;
-            pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
-            return SS4S_AUDIO_FEED_OK;
-        } else {
-            pts = next_ms;
-        }
-    }
+    int64_t pts = context->lastAudioPtsMs > now_ms ? context->lastAudioPtsMs : now_ms;
     if (pts == context->lastAudioPtsMs) {
         context->audioWinRepeats++;
-    }
-    if (pts - due_ms > context->audioWinMaxAheadMs) {
-        context->audioWinMaxAheadMs = pts - due_ms;
     }
     if (context->audioLastFeedMs > 0 && now_ms - context->audioLastFeedMs > context->audioWinMaxGapMs) {
         context->audioWinMaxGapMs = now_ms - context->audioLastFeedMs;
@@ -283,32 +228,24 @@ static SS4S_AudioFeedResult FeedAudio(SS4S_AudioInstance *instance, const unsign
     }
     /* Snapshot the 1 s window under the lock, log after releasing it. */
     bool logWindow = now_ms - context->lastAudioFillLogMs >= 1000;
-    unsigned winFeeds = 0, winRepeats = 0, plcFrames = 0, winShed = 0, winLate = 0;
-    long long winMaxGap = 0, winMaxAhead = 0, leadMs = 0;
+    unsigned winFeeds = 0, winRepeats = 0, plcFrames = 0;
+    long long winMaxGap = 0;
     if (logWindow) {
         context->lastAudioFillLogMs = now_ms;
         winFeeds = context->audioWinFeeds;
         winRepeats = context->audioWinRepeats;
         winMaxGap = (long long) context->audioWinMaxGapMs;
-        winMaxAhead = (long long) context->audioWinMaxAheadMs;
-        leadMs = (long long) context->audioLeadMs;
         plcFrames = context->audioPlcFrames;
-        winShed = context->audioWinShed;
-        winLate = context->audioWinLate;
         context->audioWinFeeds = 0;
         context->audioWinRepeats = 0;
         context->audioWinMaxGapMs = 0;
-        context->audioWinMaxAheadMs = 0;
-        context->audioWinShed = 0;
-        context->audioWinLate = 0;
     }
     pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
     if (logWindow) {
         /* 5 ms Opus frames: ~200 feeds/s. Repeats = packets stamped on the previous stamp. */
         SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL",
-                            "Audio feed 1s: %u packets, %u repeated stamps, max gap %lld ms, "
-                            "max stamp ahead of due %lld ms, lead %lld ms, PLC %u, shed %u, late %u",
-                            winFeeds, winRepeats, winMaxGap, winMaxAhead, leadMs, plcFrames, winShed, winLate);
+                            "Audio feed 1s: %u packets, %u repeated stamps, max gap %lld ms, PLC %u",
+                            winFeeds, winRepeats, winMaxGap, plcFrames);
     }
     return SS4S_AUDIO_FEED_OK;
 }

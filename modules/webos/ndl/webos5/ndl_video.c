@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "ndl_common.h"
 #include "highend_check.h"
