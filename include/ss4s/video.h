@@ -28,6 +28,10 @@ typedef enum SS4S_VideoFeedResult {
     SS4S_VIDEO_FEED_OK = 0,
     SS4S_VIDEO_FEED_NOT_READY = 1,
     SS4S_VIDEO_FEED_REQUEST_KEYFRAME = 2,
+    /** The module left this frame out to catch up. The next one must not depend on it, nor on those held before. */
+    SS4S_VIDEO_FEED_SKIPPED = 3,
+    /** Left out as well, with more to follow: the next frame comes as usual. */
+    SS4S_VIDEO_FEED_HELD = 4,
     SS4S_VIDEO_FEED_ERROR = -1,
 } SS4S_VideoFeedResult;
 

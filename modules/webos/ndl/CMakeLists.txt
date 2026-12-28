@@ -11,6 +11,8 @@ if (NOT LIBNDL_DIRECTMEDIA2_FOUND)
     pkg_check_modules(LIBNDL_DIRECTMEDIA2 libndl-directmedia2 QUIET)
 endif ()
 
+pkg_check_modules(GOBJECT REQUIRED gobject-2.0)
+
 # NDL_DirectVideoSetHDRInfo has updated to include VUI. If the toolchain does not have the updated header file,
 # we need to use the headers in mocks directory.
 list(APPEND CMAKE_MESSAGE_INDENT "  ")

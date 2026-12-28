@@ -115,15 +115,9 @@ static SS4S_AudioOpenResult OpenAudio(const SS4S_AudioInfo *info, SS4S_AudioInst
                                         opusConfig.mapping[3], opusConfig.mapping[4], opusConfig.mapping[5],
                                         (unsigned) frameDurationUs);
                 }
-                /* Aurora "Re-encode 5.1 audio" (SS4S_NDL_OPUS_REENCODE=1): transcode even a layout
-                 * NDL could take as is. Passthrough cut out on the C5 (#80); the transcoder's CBR
-                 * output in NDL's own 4-stream layout did not when it was last tried. */
-                const char *reencodeEnv = getenv("SS4S_NDL_OPUS_REENCODE");
-                const bool forceReencode = reencodeEnv != NULL && strcmp(reencodeEnv, "1") == 0;
-                if (opusConfig.channels == 6 && (forceReencode || !IsOpusPassthroughSupported(&opusConfig))) {
-                    SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "%s, enabling re-encoding. "
-                                        "This will introduce audio latency",
-                                        forceReencode ? "Re-encode 5.1 is on" : "Channel config is not supported");
+                if (opusConfig.channels == 6 && !IsOpusPassthroughSupported(&opusConfig)) {
+                    SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "Channel config is not supported, enabling re-encoding. "
+                                        "This will introduce audio latency");
                     context->opusFix = SS4S_NDLOpusFixCreate(&opusConfig);
                     if (!context->opusFix) {
                         result = SS4S_AUDIO_OPEN_ERROR;

@@ -3,11 +3,11 @@
 #include "ndl_common.h"
 #include "highend_check.h"
 #include "max_res.h"
+#include "../../common/aurora_decode_probe.h"
 #include "../../common/aurora_frame_diag.h"
+#include "../../common/aurora_player_setup.h"
 
 static SS4S_VideoOpenResult ReloadWithSize(SS4S_PlayerContext *context, int width, int height);
-
-static uint64_t GetTimeUs();
 
 /*
  * AV1-only PTS. Same Series S 120-looks-like-60 failure: the sink vsync-schedules
@@ -58,6 +58,17 @@ static bool GetCapabilities(SS4S_VideoCapabilities *capabilities) {
     return true;
 }
 
+/** LG's player runs AV1 at 60 fps at most unless told otherwise. */
+static void SetUpPlayer(const SS4S_VideoInfo *info) {
+    const float fps = info->frameRateNumerator > 0 && info->frameRateDenominator > 0
+                      ? (float) info->frameRateNumerator / (float) info->frameRateDenominator : 0;
+    if (info->codec == SS4S_VIDEO_AV1 && fps > 60.5f) {
+        AuroraPlayerSetupSet(info->frameRateNumerator, info->frameRateDenominator);
+    } else {
+        AuroraPlayerSetupSet(0, 1);
+    }
+}
+
 static SS4S_VideoOpenResult OpenVideo(const SS4S_VideoInfo *info, const SS4S_VideoExtraInfo *extraInfo,
                                       SS4S_VideoInstance **instance, SS4S_PlayerContext *context) {
     (void) extraInfo;
@@ -88,6 +99,7 @@ static SS4S_VideoOpenResult OpenVideo(const SS4S_VideoInfo *info, const SS4S_Vid
     }
     context->mediaInfo.video.unknown1 = 0;
     SS4S_NDL_webOS5_ConfigureSmoothPacing(context, info->frameRateNumerator, info->frameRateDenominator);
+    SetUpPlayer(info);
     result = ReloadWithSize(context, info->width, info->height);
     if (result != SS4S_VIDEO_OPEN_OK) {
         goto finish;
@@ -106,6 +118,14 @@ static SS4S_VideoOpenResult OpenVideo(const SS4S_VideoInfo *info, const SS4S_Vid
     return result;
 }
 
+/** From the feed thread: the player's counters are gone by the time the decoder's thread could still run. */
+static void ReportDecodeTime(SS4S_PlayerContext *context) {
+    uint32_t decodeUs;
+    if (AuroraDecodeProbeTake(&decodeUs)) {
+        SS4S_NDL_webOS5_Lib->VideoStats.ReportFrame(context->player, decodeUs);
+    }
+}
+
 static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const unsigned char *data, size_t size,
                                              SS4S_VideoFeedFlags flags, int64_t ptsUs) {
     (void) flags;
@@ -116,10 +136,19 @@ static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const
     if (!SS4S_NDL_webOS5_EnsureVideoFeedReady(context)) {
         return SS4S_VIDEO_FEED_NOT_READY;
     }
+    switch (AuroraDecodeProbeNext()) {
+        case AURORA_BACKLOG_FEED:
+            break;
+        case AURORA_BACKLOG_HOLD:
+            return SS4S_VIDEO_FEED_HELD;
+        case AURORA_BACKLOG_RESUME:
+            return SS4S_VIDEO_FEED_SKIPPED;
+    }
     if (context->mediaInfo.video.type == NDL_VIDEO_TYPE_AV1) {
         pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
         uint64_t pts = Av1NextPtsMs(context);
         pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
+        AuroraDecodeProbeFed(pts);
         int av1_rc = NDL_DirectVideoPlay((void *) data, size, (long long) pts);
         if (av1_rc != 0) {
             SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "AV1 NDL_DirectVideoPlay returned %d: %s",
@@ -130,17 +159,7 @@ static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const
             context->firstVideoFeedLogged = true;
             SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL", "First video feed accepted (AV1)");
         }
-        /* Same overlay D as HEVC (queue × interval). Do not report Play() duration:
-         * that is submit time (~0.2 ms), not decode, and made AV1 look "faster". */
-        uint64_t now = GetTimeUs();
-        int renderBufferLength = 0;
-        if (context->lastFrameTime > 0 &&
-            NDL_DirectVideoGetRenderBufferLength(&renderBufferLength) == 0) {
-            float bufLen = renderBufferLength > 0 ? (float) renderBufferLength : 0.5f;
-            float latency = bufLen * (float) (now - context->lastFrameTime);
-            SS4S_NDL_webOS5_Lib->VideoStats.ReportFrame(context->player, (int) latency);
-        }
-        context->lastFrameTime = now;
+        ReportDecodeTime(context);
         return SS4S_VIDEO_FEED_OK;
     }
     pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
@@ -162,6 +181,7 @@ static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const
     }
     pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
     uint64_t submitStart = diag ? AuroraFrameDiagNowNs() : 0;
+    AuroraDecodeProbeFed(pts);
     int rc = NDL_DirectVideoPlay((void *) data, size, (long long) pts);
     if (diag) {
         AuroraFrameDiagLogFeedAt(pts, rq, submitStart,
@@ -176,14 +196,7 @@ static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const
         context->firstVideoFeedLogged = true;
         SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL", "First video feed accepted");
     }
-    uint64_t now = GetTimeUs();
-    int renderBufferLength = 0;
-    if (context->lastFrameTime > 0 && NDL_DirectVideoGetRenderBufferLength(&renderBufferLength) == 0) {
-        float bufLen = renderBufferLength > 0 ? (float) renderBufferLength : 0.5f;
-        float latency = bufLen * (float) (now - context->lastFrameTime);
-        SS4S_NDL_webOS5_Lib->VideoStats.ReportFrame(context->player, (int) latency);
-    }
-    context->lastFrameTime = now;
+    ReportDecodeTime(context);
     return SS4S_VIDEO_FEED_OK;
 }
 
@@ -275,11 +288,6 @@ static SS4S_VideoOpenResult ReloadWithSize(SS4S_PlayerContext *context, int widt
     return SS4S_VIDEO_OPEN_OK;
 }
 
-static uint64_t GetTimeUs() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000;
-}
 
 const SS4S_VideoDriver SS4S_NDL_webOS5_VideoDriver = {
     .Base = {

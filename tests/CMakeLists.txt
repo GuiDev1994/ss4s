@@ -33,6 +33,12 @@ ss4s_add_test(player_panel_phase SOURCES test_player_panel_phase.c)
 add_executable(ss4s_test_panel_phase_pts test_panel_phase_pts.c)
 add_test(NAME panel_phase_pts COMMAND ss4s_test_panel_phase_pts)
 
+add_executable(ss4s_test_decode_latency test_decode_latency.c ../modules/webos/common/aurora_decode_latency.c)
+add_test(NAME decode_latency COMMAND ss4s_test_decode_latency)
+
+add_executable(ss4s_test_decode_backlog test_decode_backlog.c ../modules/webos/common/aurora_decode_backlog.c)
+add_test(NAME decode_backlog COMMAND ss4s_test_decode_backlog)
+
 ss4s_add_test(feed_guard SOURCES test_feed_guard.c)
 
 ss4s_add_test(video_concurrent_lifecycle_dummy SOURCES test_video_concurrent_lifecycle.c ARGS dummy)

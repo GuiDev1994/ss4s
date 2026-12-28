@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 
 #include "opus_empty.h"
+#include "../../common/aurora_decode_probe.h"
 #include "../../common/aurora_frame_diag.h"
 
 /* pf-webOS NDL v2 load prime (client-webos f93738278 / PR #249). */
@@ -718,6 +719,7 @@ static int UnloadMedia(SS4S_PlayerContext *context) {
         SS4S_NDL_webOS5_LogRenderPacing(context);
         context->mediaLoaded = false;
         AuroraFrameDiagEndSession();
+        AuroraDecodeProbeEnd();
         ret = NDL_DirectMediaUnload();
     }
     return ret;
@@ -756,7 +758,9 @@ static int LoadMedia(SS4S_PlayerContext *context) {
     context->lastAudioFillLogMs = 0;
     /* PTS domain origin is the load CALL, matching pf-webOS load_instant. */
     clock_gettime(CLOCK_MONOTONIC, &context->mediaLoadedTime);
+    AuroraDecodeProbeBegin(SS4S_NDL_webOS5_Log);
     if ((ret = NDL_DirectMediaLoad(&info, LoadCallback)) != 0) {
+        AuroraDecodeProbeEnd();
         SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "NDL_DirectMediaLoad returned %d: %s", ret,
                             NDL_DirectMediaGetError());
         return ret;
@@ -809,7 +813,6 @@ static int LoadMedia(SS4S_PlayerContext *context) {
     NdlPresentGateReset(context);
     ResetRenderPacing(context);
     SS4S_PanelPhaseClockInit(&context->panelPhaseClock, context->panelPhaseIntervalUs);
-    context->lastFrameTime = 0;
     return ret;
 }
 
