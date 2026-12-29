@@ -43,6 +43,10 @@ typedef int (*ProbeCallback)(void *pad, ProbeInfo *info, gpointer data);
 static pthread_mutex_t probeLock = PTHREAD_MUTEX_INITIALIZER;
 static AuroraDecodeLatency probeLatency;
 static AuroraDecodeBacklog probeBacklog;
+static AuroraDecodeStall probeStall;
+static bool probeReloading;
+/** For the log: what the stream went through before the decoder stopped. */
+static uint64_t probeCutUs;
 static SS4S_LoggingFunction *probeLog;
 static bool probeActive;
 static bool probeAttached;
@@ -77,6 +81,7 @@ static int FrameDecoded(void *pad, ProbeInfo *info, gpointer data) {
     const bool active = probeActive;
     if (active) {
         matched = AuroraDecodeLatencyDecoded(&probeLatency, pts, now);
+        AuroraDecodeStallDecoded(&probeStall, probeLatency.count, now);
         if (matched) {
             AuroraDecodeBacklogDecoded(&probeBacklog, probeLatency.count, probeLatency.lastUs, now);
         }
@@ -191,6 +196,9 @@ void AuroraDecodeProbeBegin(SS4S_LoggingFunction *log) {
     pthread_mutex_lock(&probeLock);
     AuroraDecodeLatencyReset(&probeLatency);
     AuroraDecodeBacklogReset(&probeBacklog);
+    AuroraDecodeStallLoaded(&probeStall, probeReloading);
+    probeReloading = false;
+    probeCutUs = 0;
     probeLog = log;
     probeAttached = false;
     probeMatchLogged = false;
@@ -206,6 +214,32 @@ void AuroraDecodeProbeEnd(void) {
     pthread_mutex_unlock(&probeLock);
 }
 
+AuroraStallAction AuroraDecodeProbeStalled(void) {
+    const uint64_t now = NowUs();
+    AuroraStallAction action = AURORA_STALL_NONE;
+    pthread_mutex_lock(&probeLock);
+    if (probeActive && probeAttached) {
+        action = AuroraDecodeStallNext(&probeStall, now);
+        if (action != AURORA_STALL_NONE) {
+            /* What comes next is a whole picture, nothing left to hold back for. */
+            AuroraDecodeBacklogReset(&probeBacklog);
+            probeSkipsLogged = 0;
+            probeReloading = action == AURORA_STALL_RELOAD;
+        }
+    }
+    SS4S_LoggingFunction *log = probeLog;
+    const unsigned inside = probeStall.inside;
+    const unsigned silentMs = (unsigned) ((now - probeStall.sinceUs) / 1000);
+    const int cutMs = probeCutUs != 0 ? (int) ((now - probeCutUs) / 1000) : -1;
+    pthread_mutex_unlock(&probeLock);
+    if (action != AURORA_STALL_NONE) {
+        log(SS4S_LogLevelWarn, "Decode", "Decoder stopped: no picture for %u ms, %u frames inside, last queue cut "
+                                         "%d ms ago. %s", silentMs, inside, cutMs,
+            action == AURORA_STALL_RELOAD ? "Loading the player again" : "Asking for a whole picture");
+    }
+    return action;
+}
+
 AuroraBacklogAction AuroraDecodeProbeNext(void) {
     const uint64_t now = NowUs();
     AuroraBacklogAction action = AURORA_BACKLOG_FEED;
@@ -213,6 +247,9 @@ AuroraBacklogAction AuroraDecodeProbeNext(void) {
     pthread_mutex_lock(&probeLock);
     if (probeActive && probeAttached) {
         action = AuroraDecodeBacklogNext(&probeBacklog, probeLatency.count, now);
+        if (action == AURORA_BACKLOG_RESUME) {
+            probeCutUs = now;
+        }
         /* A scene that is too heavy cuts the queue several times a second. */
         if (probeBacklog.skips != probeSkipsLogged && now - probeSkipLogUs >= SKIP_LOG_US) {
             skips = probeBacklog.skips - probeSkipsLogged;
@@ -236,6 +273,7 @@ void AuroraDecodeProbeFed(uint64_t ptsMs) {
     pthread_mutex_lock(&probeLock);
     if (probeActive && probeAttached) {
         AuroraDecodeLatencyFed(&probeLatency, ptsMs, now);
+        AuroraDecodeStallFed(&probeStall, now);
     }
     pthread_mutex_unlock(&probeLock);
 }

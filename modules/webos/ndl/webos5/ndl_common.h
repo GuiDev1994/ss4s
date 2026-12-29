@@ -42,6 +42,9 @@ struct SS4S_PlayerContext {
     _Atomic bool panelPhaseLoosen;
     int aspectRatio;
     bool hasHdrInfo;
+    NDL_DIRECTVIDEO_HDR_INFO_T hdrInfo;
+    /* The decoder died and the player was loaded again: only a whole picture may go in first. */
+    bool needKeyframe;
     /* Smooth presentation pacing (virtual PTS grid). */
     bool smoothPacing;
     /* When true: map host PTS only (no interval grid / drift clamp). */

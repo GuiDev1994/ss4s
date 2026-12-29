@@ -29,6 +29,10 @@ static void Av1PtsReset(int fpsNum, int fpsDen) {
 static uint64_t Av1NextPtsMs(SS4S_PlayerContext *context) {
     uint64_t wall = SS4S_NDL_webOS5_GetPts(context);
     uint64_t pts = wall;
+    /* The player was loaded again since then, its clock starts over. */
+    if (av1_pts_inited && av1_last_pts_ms > wall + 1000) {
+        av1_pts_inited = false;
+    }
     if (av1_pts_inited && pts <= av1_last_pts_ms) {
         pts = av1_last_pts_ms + 1;
     }
@@ -75,6 +79,7 @@ static SS4S_VideoOpenResult OpenVideo(const SS4S_VideoInfo *info, const SS4S_Vid
     SS4S_NDL_webOS5_Log(SS4S_LogLevelInfo, "NDL", "OpenVideo called");
     pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
     memset(&context->mediaInfo.video, 0, sizeof(context->mediaInfo.video));
+    context->needKeyframe = false;
     SS4S_VideoOpenResult result;
     switch (info->codec) {
         case SS4S_VIDEO_H264: {
@@ -126,15 +131,46 @@ static void ReportDecodeTime(SS4S_PlayerContext *context) {
     }
 }
 
+/** The decoder died without the player saying so. On the feed thread, so no other feed is running. */
+static SS4S_VideoFeedResult RestartPlayer(SS4S_PlayerContext *context) {
+    pthread_mutex_lock(&SS4S_NDL_webOS5_Lock);
+    if (!context->mediaLoaded) {
+        pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
+        return SS4S_VIDEO_FEED_NOT_READY;
+    }
+    const bool ok = SS4S_NDL_webOS5_ReloadMedia(context) == 0;
+    if (ok && context->hasHdrInfo) {
+        NDL_DirectVideoSetHDRInfo(context->hdrInfo);
+    }
+    context->needKeyframe = true;
+    pthread_mutex_unlock(&SS4S_NDL_webOS5_Lock);
+    SS4S_NDL_webOS5_Log(SS4S_LogLevelWarn, "NDL", "Player loaded again after the decoder stopped: %s",
+                        ok ? "ok" : "failed");
+    return ok ? SS4S_VIDEO_FEED_REQUEST_KEYFRAME : SS4S_VIDEO_FEED_ERROR;
+}
+
 static SS4S_VideoFeedResult FeedVideoWithPTS(SS4S_VideoInstance *instance, const unsigned char *data, size_t size,
                                              SS4S_VideoFeedFlags flags, int64_t ptsUs) {
-    (void) flags;
     SS4S_PlayerContext *context = (void *) instance;
     if (!context->mediaLoaded) {
         return SS4S_VIDEO_FEED_NOT_READY;
     }
     if (!SS4S_NDL_webOS5_EnsureVideoFeedReady(context)) {
         return SS4S_VIDEO_FEED_NOT_READY;
+    }
+    if (context->needKeyframe) {
+        if ((flags & SS4S_VIDEO_FEED_DATA_KEYFRAME) == 0) {
+            return SS4S_VIDEO_FEED_REQUEST_KEYFRAME;
+        }
+        context->needKeyframe = false;
+    }
+    switch (AuroraDecodeProbeStalled()) {
+        case AURORA_STALL_NONE:
+            break;
+        case AURORA_STALL_KEYFRAME:
+            return SS4S_VIDEO_FEED_REQUEST_KEYFRAME;
+        case AURORA_STALL_RELOAD:
+            return RestartPlayer(context);
     }
     switch (AuroraDecodeProbeNext()) {
         case AURORA_BACKLOG_FEED:
@@ -263,6 +299,7 @@ static bool SetHDRInfo(SS4S_VideoInstance *instance, const SS4S_VideoHDRInfo *in
                              hdrInfo.maxContentLightLevel, hdrInfo.maxPicAverageLightLevel,
                              hdrInfo.transferCharacteristics, hdrInfo.colorPrimaries, hdrInfo.matrixCoeffs);
 
+    context->hdrInfo = hdrInfo;
     return NDL_DirectVideoSetHDRInfo(hdrInfo) == 0;
 }
 

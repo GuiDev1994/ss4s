@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "aurora_decode_backlog.h"
+#include "aurora_decode_stall.h"
 #include "ss4s/modapi.h"
 
 /**
@@ -20,6 +21,12 @@ void AuroraDecodeProbeEnd(void);
 
 /** Whether the next frame should go in, see AuroraDecodeBacklogNext. Always FEED without a measurement. */
 AuroraBacklogAction AuroraDecodeProbeNext(void);
+
+/**
+ * Whether the decoder stopped giving pictures, see AuroraDecodeStallNext. Call before AuroraDecodeProbeNext.
+ * After KEYFRAME or RELOAD the frame at hand must not be fed.
+ */
+AuroraStallAction AuroraDecodeProbeStalled(void);
 
 /** Call right before handing the frame to the player. */
 void AuroraDecodeProbeFed(uint64_t ptsMs);

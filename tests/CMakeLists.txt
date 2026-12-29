@@ -39,6 +39,9 @@ add_test(NAME decode_latency COMMAND ss4s_test_decode_latency)
 add_executable(ss4s_test_decode_backlog test_decode_backlog.c ../modules/webos/common/aurora_decode_backlog.c)
 add_test(NAME decode_backlog COMMAND ss4s_test_decode_backlog)
 
+add_executable(ss4s_test_decode_stall test_decode_stall.c ../modules/webos/common/aurora_decode_stall.c)
+add_test(NAME decode_stall COMMAND ss4s_test_decode_stall)
+
 ss4s_add_test(feed_guard SOURCES test_feed_guard.c)
 
 ss4s_add_test(video_concurrent_lifecycle_dummy SOURCES test_video_concurrent_lifecycle.c ARGS dummy)
